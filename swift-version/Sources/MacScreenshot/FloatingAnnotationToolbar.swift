@@ -57,6 +57,10 @@ final class FloatingAnnotationToolbar: NSView {
     private var boldButton: PillToggleButton?
     private var italicButton: PillToggleButton?
 
+    var mainBarFrame: NSRect { mainCard.frame }
+    var optionsBarFrame: NSRect { optionsCard.frame }
+    var isOptionsBarVisible: Bool { !optionsCard.isHidden }
+
     private var lastSelection: NSRect = .zero
     private var lastContainerBounds: NSRect = .zero
 
@@ -204,7 +208,6 @@ final class FloatingAnnotationToolbar: NSView {
         let barGap: CGFloat = 6
         let edgePad: CGFloat = 8
 
-        mainStack.layoutSubtreeIfNeeded()
         let mainSize = NSSize(
             width: ceil(mainStack.fittingSize.width) + 16,
             height: 40
@@ -213,7 +216,6 @@ final class FloatingAnnotationToolbar: NSView {
         let hasOptions = !optionsCard.isHidden
         var optionsSize = NSSize.zero
         if hasOptions {
-            optionsStack.layoutSubtreeIfNeeded()
             optionsSize = NSSize(
                 width: ceil(optionsStack.fittingSize.width) + 16,
                 height: 36
@@ -270,9 +272,11 @@ final class FloatingAnnotationToolbar: NSView {
         mainStack.alignment = .centerY
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         mainCard.contentContainer.addSubview(mainStack)
+        let mainTrailing = mainStack.trailingAnchor.constraint(equalTo: mainCard.contentContainer.trailingAnchor, constant: -8)
+        mainTrailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
             mainStack.leadingAnchor.constraint(equalTo: mainCard.contentContainer.leadingAnchor, constant: 8),
-            mainStack.trailingAnchor.constraint(equalTo: mainCard.contentContainer.trailingAnchor, constant: -8),
+            mainTrailing,
             mainStack.centerYAnchor.constraint(equalTo: mainCard.contentContainer.centerYAnchor),
         ])
 
@@ -314,9 +318,11 @@ final class FloatingAnnotationToolbar: NSView {
         optionsStack.alignment = .centerY
         optionsStack.translatesAutoresizingMaskIntoConstraints = false
         optionsCard.contentContainer.addSubview(optionsStack)
+        let optionsTrailing = optionsStack.trailingAnchor.constraint(equalTo: optionsCard.contentContainer.trailingAnchor, constant: -8)
+        optionsTrailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
             optionsStack.leadingAnchor.constraint(equalTo: optionsCard.contentContainer.leadingAnchor, constant: 8),
-            optionsStack.trailingAnchor.constraint(equalTo: optionsCard.contentContainer.trailingAnchor, constant: -8),
+            optionsTrailing,
             optionsStack.centerYAnchor.constraint(equalTo: optionsCard.contentContainer.centerYAnchor),
         ])
         optionsCard.isHidden = true

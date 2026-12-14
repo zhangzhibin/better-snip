@@ -43,6 +43,7 @@ private final class TextEditField: NSTextField {
 class AnnotationCanvas: NSView, NSTextFieldDelegate {
 
     private static let ciContext = CIContext()
+    private static let softwareCIContext = CIContext(options: [.useSoftwareRenderer: true])
 
     // MARK: - 公共属性
 
@@ -588,7 +589,7 @@ class AnnotationCanvas: NSView, NSTextFieldDelegate {
 
     // MARK: - 缩放计算
 
-    private func resizedFrame(original: NSRect, handle: ResizeHandle, currentPoint: NSPoint) -> NSRect {
+    func resizedFrame(original: NSRect, handle: ResizeHandle, currentPoint: NSPoint) -> NSRect {
         let minDim: CGFloat = 10
         var minX = original.minX
         var maxX = original.maxX
@@ -835,6 +836,11 @@ class AnnotationCanvas: NSView, NSTextFieldDelegate {
         return false
     }
 
+    func selectAnnotation(_ annotation: Annotation) {
+        state = .selected(annotation)
+        setNeedsDisplay(bounds)
+    }
+
     func clearSelection() {
         commitTextEditingIfNeeded()
         if case .idle = state { return }
@@ -879,7 +885,7 @@ class AnnotationCanvas: NSView, NSTextFieldDelegate {
     }
 
     /// 根据涂抹路径和背景图生成马赛克预渲染图
-    private func generateMosaicImage(for annotation: Annotation) {
+    func generateMosaicImage(for annotation: Annotation) {
         guard let bg = backgroundImage, !annotation.points.isEmpty else { return }
 
         let f = annotation.frame
@@ -912,7 +918,8 @@ class AnnotationCanvas: NSView, NSTextFieldDelegate {
         filter.setValue(CIVector(x: 0, y: 0), forKey: kCIInputCenterKey)
 
         guard let pixelatedCI = filter.outputImage,
-              let pixelatedCG = Self.ciContext.createCGImage(pixelatedCI, from: ciImage.extent) else { return }
+              let pixelatedCG = Self.ciContext.createCGImage(pixelatedCI, from: ciImage.extent)
+                ?? Self.softwareCIContext.createCGImage(pixelatedCI, from: ciImage.extent) else { return }
 
         // 创建最终图像：用笔刷路径做 clip，只保留涂抹区域的马赛克
         let w = Int(fullCropRect.width), h = Int(fullCropRect.height)

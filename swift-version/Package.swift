@@ -34,5 +34,10 @@ let package = Package(
                 .linkedFramework("Carbon"),
             ]
         ),
+        .testTarget(
+            name: "MacScreenshotTests",
+            dependencies: ["MacScreenshot"],
+            path: "Tests/MacScreenshotTests"
+        ),
     ]
 )
