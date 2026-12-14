@@ -96,18 +96,39 @@ enum ScreenCapture {
         }
     }
 
-    static func writeToClipboard(_ cgImage: CGImage) -> Bool {
+    /// 预编码剪贴板数据（可在后台线程调用，避免大图卡住主线程）
+    struct ClipboardPayload {
+        let tiffData: Data
+        let pngData: Data?
+    }
+
+    static func encodeClipboardPayload(_ cgImage: CGImage, scale: CGFloat = 1) -> ClipboardPayload? {
         let rep = NSBitmapImageRep(cgImage: cgImage)
+        let effectiveScale = max(scale, 1)
+        rep.size = NSSize(
+            width: CGFloat(cgImage.width) / effectiveScale,
+            height: CGFloat(cgImage.height) / effectiveScale
+        )
         guard let tiffData = rep.tiffRepresentation else {
             NSLog("[ScreenCapture] tiffRepresentation failed")
-            return false
+            return nil
         }
+        let pngData = ImageFileWriter.losslessPNG(cgImage, scale: effectiveScale)
+        return ClipboardPayload(tiffData: tiffData, pngData: pngData)
+    }
+
+    static func writePayloadToClipboard(_ payload: ClipboardPayload) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setData(tiffData, forType: .tiff)
-        if let pngData = ImageFileWriter.losslessPNG(cgImage) {
+        pasteboard.setData(payload.tiffData, forType: .tiff)
+        if let pngData = payload.pngData {
             pasteboard.setData(pngData, forType: .png)
         }
         return true
+    }
+
+    static func writeToClipboard(_ cgImage: CGImage, scale: CGFloat = 1) -> Bool {
+        guard let payload = encodeClipboardPayload(cgImage, scale: scale) else { return false }
+        return writePayloadToClipboard(payload)
     }
 }

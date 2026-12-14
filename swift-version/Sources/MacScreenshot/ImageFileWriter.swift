@@ -7,8 +7,22 @@ import UniformTypeIdentifiers
 /// 把截图编码成文件数据。PNG 默认走减色索引图；剪贴板不走这里的有损路径。
 enum ImageFileWriter {
 
-    static func losslessPNG(_ image: CGImage) -> Data? {
-        NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    /// 生成带可选 DPI 元数据的无损 PNG（供文件保存或剪贴板写入使用）
+    static func losslessPNG(_ image: CGImage, scale: CGFloat = 1) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        }
+        let dpi = max(1, scale) * 72
+        let props: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        }
+        return data as Data
     }
 
     static func data(for image: CGImage, format: ImageFileFormat, quality: Int) -> Data? {
@@ -120,7 +134,7 @@ enum ImageFileWriter {
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: rowBytes,
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return false }
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
@@ -216,12 +230,37 @@ enum ImageFileWriter {
         return nil
     }
 
+    private static let crcTable: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) == 1 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
     private static func adler32(_ data: [UInt8]) -> UInt32 {
+        let mod: UInt32 = 65521
+        let chunkLimit = 5552
         var a: UInt32 = 1
         var b: UInt32 = 0
-        for byte in data {
-            a = (a + UInt32(byte)) % 65521
-            b = (b + a) % 65521
+        var offset = 0
+        let count = data.count
+        data.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            while offset < count {
+                let end = min(offset + chunkLimit, count)
+                var i = offset
+                while i < end {
+                    a &+= UInt32(base[i])
+                    b &+= a
+                    i += 1
+                }
+                a %= mod
+                b %= mod
+                offset = end
+            }
         }
         return (b << 16) | a
     }
@@ -238,11 +277,10 @@ enum ImageFileWriter {
 
     private static func pngCRC(_ data: Data) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                let mask: UInt32 = (crc & 1) == 1 ? 0xEDB8_8320 : 0
-                crc = (crc >> 1) ^ mask
+        data.withUnsafeBytes { raw in
+            for byte in raw {
+                let index = Int((crc ^ UInt32(byte)) & 0xFF)
+                crc = crcTable[index] ^ (crc >> 8)
             }
         }
         return crc ^ 0xFFFF_FFFF

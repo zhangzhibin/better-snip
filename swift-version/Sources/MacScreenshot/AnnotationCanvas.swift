@@ -8,9 +8,25 @@ enum ResizeHandle: Int, CaseIterable {
     case bottomLeft, bottomCenter, bottomRight
 }
 
-/// 用于标注文字编辑，支持 Esc 取消
+/// 用于标注文字编辑：透明底 + 虚线边框（所见即所得），支持 Esc 取消
 private final class TextEditField: NSTextField {
     var onEscape: (() -> Void)?
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(white: 0, alpha: 0.18).setFill()
+        let bg = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3)
+        bg.fill()
+
+        NSColor.controlAccentColor.setStroke()
+        let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3)
+        border.lineWidth = 1
+        let dash: [CGFloat] = [4, 3]
+        border.setLineDash(dash, count: 2, phase: 0)
+        border.stroke()
+
+        super.draw(dirtyRect)
+    }
+
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape
             onEscape?()
@@ -18,15 +34,36 @@ private final class TextEditField: NSTextField {
         }
         super.keyDown(with: event)
     }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
 }
 
-class AnnotationCanvas: NSView {
+class AnnotationCanvas: NSView, NSTextFieldDelegate {
+
+    private static let ciContext = CIContext()
 
     // MARK: - 公共属性
 
     var backgroundImage: CGImage?
+    /// 嵌入遮罩层时可关闭背景图绘制（底层已画），仍保留 backgroundImage 供马赛克采样
+    var drawsBackground: Bool = true
+    /// 设为 nil 表示当前不处于绘制工具模式（仅可选择/移动/删除已有标注）
+    var isDrawingEnabled: Bool = true
     var annotations: [Annotation] = []
     var onAnnotationsChanged: (() -> Void)?
+    var onSelectionChanged: ((Annotation?) -> Void)?
+
+    var canUndo: Bool { !annotations.isEmpty }
+    var selectedAnnotation: Annotation? {
+        switch state {
+        case .selected(let ann), .moving(let ann, _), .resizing(let ann, _, _), .editingText(let ann):
+            return ann
+        default:
+            return nil
+        }
+    }
 
     var currentTool: AnnotationTool = .arrow
     var currentColor: NSColor = .systemRed
@@ -50,6 +87,11 @@ class AnnotationCanvas: NSView {
         return false
     }
 
+    /// 中文/日文等输入法正在组合候选项时返回 true，避免 Return/Esc 抢断输入法选词
+    var isComposingIME: Bool {
+        (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    }
+
     // MARK: - 状态
 
     private enum State {
@@ -57,11 +99,17 @@ class AnnotationCanvas: NSView {
         case drawing
         case selected(Annotation)
         case moving(Annotation, NSPoint)
-        case resizing(Annotation, ResizeHandle, NSRect)
+        case resizing(Annotation, ResizeHandle, Annotation.ResizeSnapshot)
         case editingText(Annotation)
     }
 
-    private var state: State = .idle
+    private var state: State = .idle {
+        didSet {
+            notifySelectionIfNeeded()
+        }
+    }
+    private weak var lastNotifiedSelection: Annotation?
+    private var isNewTextAnnotation = false
     private var drawingAnnotation: Annotation?
     private var textField: NSTextField?
     private var textEditKeyMonitor: Any?
@@ -75,6 +123,10 @@ class AnnotationCanvas: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
+    deinit {
+        removeTextEditKeyMonitor()
+    }
+
     private let handleSize: CGFloat = 8
 
     // MARK: - 绘制
@@ -84,7 +136,7 @@ class AnnotationCanvas: NSView {
         guard let ctx = NSGraphicsContext.current else { return }
 
         // 绘制背景图
-        if let bg = backgroundImage {
+        if drawsBackground, let bg = backgroundImage {
             let cgCtx = ctx.cgContext
             cgCtx.saveGState()
             cgCtx.translateBy(x: 0, y: bounds.height)
@@ -93,8 +145,9 @@ class AnnotationCanvas: NSView {
             cgCtx.restoreGState()
         }
 
-        // 绘制所有已完成标记
+        // 绘制所有已完成标记（正在编辑文字的标注由输入框实时显示，避免重影）
         for annotation in annotations {
+            if case .editingText(let editing) = state, editing === annotation { continue }
             annotation.draw()
         }
 
@@ -219,7 +272,8 @@ class AnnotationCanvas: NSView {
         borderPath.setLineDash(dashPattern, count: 2, phase: 0)
         borderPath.stroke()
 
-        // 8 个手柄
+        // 8 个手柄（文字标注不支持手柄缩放）
+        guard annotation.supportsResizeHandles else { return }
         NSColor.white.setFill()
         NSColor.controlAccentColor.setStroke()
         for handle in ResizeHandle.allCases {
@@ -291,9 +345,11 @@ class AnnotationCanvas: NSView {
         }
 
         // 检查是否点击在选中标记的手柄上
-        if case .selected(let ann) = state {
+        if case .selected(let ann) = state, ann.supportsResizeHandles {
             if let handle = hitHandle(point: point, in: ann.frame) {
-                state = .resizing(ann, handle, ann.frame)
+                if ann.tool == .mosaic { ann.mosaicImage = nil }
+                state = .resizing(ann, handle, ann.makeResizeSnapshot())
+                setNeedsDisplay(bounds)
                 return
             }
         }
@@ -302,8 +358,8 @@ class AnnotationCanvas: NSView {
         for annotation in annotations.reversed() {
             if annotation.hitTest(point: point) {
                 state = .selected(annotation)
-                if currentTool == .text && annotation.tool == .text {
-                    startTextEditing(annotation)
+                if annotation.tool == .text && (currentTool == .text || event.clickCount >= 2) {
+                    startTextEditing(annotation, isNew: false)
                     return
                 }
                 setNeedsDisplay(bounds)
@@ -311,21 +367,25 @@ class AnnotationCanvas: NSView {
             }
         }
 
-        // 箭头工具下双击空白：结束截图（裁剪/文字工具仍走各自的双击）
-        if event.clickCount >= 2, currentTool == .arrow {
+        // 双击空白：结束截图（文字/裁剪工具除外）
+        if event.clickCount >= 2, (!isDrawingEnabled || (currentTool != .text && currentTool != .crop)) {
             onRequestFinish?()
             return
         }
 
-        // 没有命中 → 开始绘制
+        // 没有命中 → 若未激活绘制工具，则取消选中即可
         state = .idle
+        guard isDrawingEnabled else {
+            setNeedsDisplay(bounds)
+            return
+        }
         if currentTool == .text {
             let ann = makeAnnotation()
             ann.startPoint = point
-            ann.text = "Text"
+            ann.text = ""
             annotations.append(ann)
             onAnnotationsChanged?()
-            startTextEditing(ann)
+            startTextEditing(ann, isNew: true)
             return
         }
 
@@ -382,7 +442,8 @@ class AnnotationCanvas: NSView {
             setNeedsDisplay(bounds)
 
         case .selected(let ann):
-            // 开始移动
+            // 开始移动（马赛克移动期间显示笔触预览，松手后重新采样新位置）
+            if ann.tool == .mosaic { ann.mosaicImage = nil }
             state = .moving(ann, point)
 
         case .moving(let ann, let lastPoint):
@@ -393,10 +454,9 @@ class AnnotationCanvas: NSView {
             onAnnotationsChanged?()
             setNeedsDisplay(bounds)
 
-        case .resizing(let ann, let handle, let originalFrame):
-            let newFrame = resizedFrame(original: originalFrame, handle: handle, currentPoint: point)
-            ann.resize(to: newFrame)
-            state = .resizing(ann, handle, ann.frame)
+        case .resizing(let ann, let handle, let snapshot):
+            let newFrame = resizedFrame(original: snapshot.frame, handle: handle, currentPoint: point)
+            ann.resize(from: snapshot, to: newFrame)
             onAnnotationsChanged?()
             setNeedsDisplay(bounds)
 
@@ -445,10 +505,16 @@ class AnnotationCanvas: NSView {
             setNeedsDisplay(bounds)
 
         case .moving(let ann, _):
+            if ann.tool == .mosaic {
+                generateMosaicImage(for: ann)
+            }
             state = .selected(ann)
             setNeedsDisplay(bounds)
 
         case .resizing(let ann, _, _):
+            if ann.tool == .mosaic {
+                generateMosaicImage(for: ann)
+            }
             state = .selected(ann)
             setNeedsDisplay(bounds)
 
@@ -523,71 +589,65 @@ class AnnotationCanvas: NSView {
     // MARK: - 缩放计算
 
     private func resizedFrame(original: NSRect, handle: ResizeHandle, currentPoint: NSPoint) -> NSRect {
-        var newFrame = original
+        let minDim: CGFloat = 10
+        var minX = original.minX
+        var maxX = original.maxX
+        var minY = original.minY
+        var maxY = original.maxY
+
         switch handle {
         case .topLeft:
-            newFrame.origin.x = currentPoint.x
-            newFrame.origin.y = currentPoint.y
-            newFrame.size.width = original.maxX - currentPoint.x
-            newFrame.size.height = original.maxY - currentPoint.y
+            minX = min(currentPoint.x, maxX - minDim)
+            minY = min(currentPoint.y, maxY - minDim)
         case .topCenter:
-            newFrame.origin.y = currentPoint.y
-            newFrame.size.height = original.maxY - currentPoint.y
+            minY = min(currentPoint.y, maxY - minDim)
         case .topRight:
-            newFrame.size.width = currentPoint.x - original.minX
-            newFrame.origin.y = currentPoint.y
-            newFrame.size.height = original.maxY - currentPoint.y
+            maxX = max(currentPoint.x, minX + minDim)
+            minY = min(currentPoint.y, maxY - minDim)
         case .middleLeft:
-            newFrame.origin.x = currentPoint.x
-            newFrame.size.width = original.maxX - currentPoint.x
+            minX = min(currentPoint.x, maxX - minDim)
         case .middleRight:
-            newFrame.size.width = currentPoint.x - original.minX
+            maxX = max(currentPoint.x, minX + minDim)
         case .bottomLeft:
-            newFrame.origin.x = currentPoint.x
-            newFrame.size.width = original.maxX - currentPoint.x
-            newFrame.size.height = currentPoint.y - original.minY
+            minX = min(currentPoint.x, maxX - minDim)
+            maxY = max(currentPoint.y, minY + minDim)
         case .bottomCenter:
-            newFrame.size.height = currentPoint.y - original.minY
+            maxY = max(currentPoint.y, minY + minDim)
         case .bottomRight:
-            newFrame.size.width = currentPoint.x - original.minX
-            newFrame.size.height = currentPoint.y - original.minY
+            maxX = max(currentPoint.x, minX + minDim)
+            maxY = max(currentPoint.y, minY + minDim)
         }
-        // 保证最小尺寸
-        if newFrame.width < 10 { newFrame.size.width = 10 }
-        if newFrame.height < 10 { newFrame.size.height = 10 }
-        return newFrame
+        return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     // MARK: - 文字编辑
 
-    private func startTextEditing(_ annotation: Annotation) {
+    private func startTextEditing(_ annotation: Annotation, isNew: Bool) {
+        isNewTextAnnotation = isNew
         state = .editingText(annotation)
 
         textEditKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
             if event.keyCode == 53, case .editingText(let ann) = self.state {
+                if self.isComposingIME { return event }
                 self.cancelTextEditing(ann)
                 return nil
             }
             return event
         }
 
-        let frame = annotation.frame
-        let tf = TextEditField(frame: NSRect(
-            x: frame.origin.x,
-            y: frame.origin.y,
-            width: max(frame.width, 120),
-            height: max(frame.height, annotation.font.pointSize + 8)
-        ))
+        let tf = TextEditField(frame: textFieldFrame(for: annotation.text, origin: annotation.startPoint, font: annotation.font))
         tf.font = annotation.font
         tf.textColor = annotation.color
         tf.stringValue = annotation.text
-        tf.isBezeled = true
-        tf.bezelStyle = .roundedBezel
+        tf.placeholderString = "Text"
+        tf.isBezeled = false
+        tf.isBordered = false
         tf.isEditable = true
-        tf.drawsBackground = true
-        tf.backgroundColor = .white
-        tf.focusRingType = .default
+        tf.drawsBackground = false
+        tf.backgroundColor = .clear
+        tf.focusRingType = .none
+        tf.delegate = self
         tf.target = self
         tf.action = #selector(textFieldAction(_:))
         tf.onEscape = { [weak self] in
@@ -597,6 +657,24 @@ class AnnotationCanvas: NSView {
         addSubview(tf)
         window?.makeFirstResponder(tf)
         textField = tf
+        setNeedsDisplay(bounds)
+    }
+
+    private func textFieldFrame(for text: String, origin: NSPoint, font: NSFont) -> NSRect {
+        let sample = text.isEmpty ? "Text" : text
+        let measured = (sample as NSString).size(withAttributes: [.font: font])
+        let maxW = max(80, bounds.width - origin.x - 4)
+        let width = min(max(measured.width + 24, 90), maxW)
+        let height = max(measured.height + 6, font.pointSize + 10)
+        let x = min(max(2, origin.x), max(2, bounds.width - width - 2))
+        let y = min(max(2, origin.y), max(2, bounds.height - height - 2))
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard case .editingText(let ann) = state, let tf = textField else { return }
+        tf.frame = textFieldFrame(for: tf.stringValue, origin: ann.startPoint, font: ann.font)
+        tf.needsDisplay = true
     }
 
     @objc private func textFieldAction(_ sender: NSTextField) {
@@ -612,7 +690,8 @@ class AnnotationCanvas: NSView {
             tf.removeFromSuperview()
             textField = nil
         }
-        if annotation.text.isEmpty {
+        isNewTextAnnotation = false
+        if annotation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             deleteAnnotation(annotation)
         } else {
             onAnnotationsChanged?()
@@ -621,18 +700,30 @@ class AnnotationCanvas: NSView {
         setNeedsDisplay(bounds)
     }
 
-    /// Esc 取消文字编辑：如果文字是默认值则删除
+    /// Esc 取消文字编辑：仅新建未提交的空/新标注才删除，已有标注恢复原内容
     private func cancelTextEditing(_ annotation: Annotation) {
         removeTextEditKeyMonitor()
         if let tf = textField {
             tf.removeFromSuperview()
             textField = nil
         }
-        if annotation.text == "Text" || annotation.text.isEmpty {
+        let shouldDelete = isNewTextAnnotation || annotation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        isNewTextAnnotation = false
+        if shouldDelete {
             deleteAnnotation(annotation)
         }
         state = .idle
         setNeedsDisplay(bounds)
+    }
+
+    /// 若正在编辑文字则取消文字编辑并返回 true（供外层实现第一次 Esc 退出文字编辑）
+    @discardableResult
+    func cancelTextEditingIfNeeded() -> Bool {
+        if case .editingText(let ann) = state {
+            cancelTextEditing(ann)
+            return true
+        }
+        return false
     }
 
     private func removeTextEditKeyMonitor() {
@@ -642,7 +733,71 @@ class AnnotationCanvas: NSView {
         }
     }
 
-    /// 实时更新当前选中/编辑中标记的属性
+    private func notifySelectionIfNeeded() {
+        let current = selectedAnnotation
+        guard current !== lastNotifiedSelection else { return }
+        lastNotifiedSelection = current
+        onSelectionChanged?(current)
+    }
+
+    /// 按单属性更新当前选中/编辑中的标注，不覆盖其他未改动的属性
+    func applyColor(_ color: NSColor) {
+        currentColor = color
+        switch state {
+        case .editingText(let ann):
+            ann.color = color
+            textField?.textColor = color
+        case .selected(let ann):
+            ann.color = color
+        default:
+            return
+        }
+        setNeedsDisplay(bounds)
+    }
+
+    func applyLineWidth(_ width: CGFloat) {
+        currentLineWidth = width
+        if case .selected(let ann) = state {
+            if ann.tool == .mosaic {
+                ann.brushWidth = mosaicBrushWidth
+                generateMosaicImage(for: ann)
+            } else {
+                ann.lineWidth = width
+            }
+            setNeedsDisplay(bounds)
+        }
+    }
+
+    func applyDashPattern(_ pattern: [CGFloat]) {
+        currentDashPattern = pattern
+        if case .selected(let ann) = state, ann.tool != .text, ann.tool != .mosaic {
+            ann.dashPattern = pattern
+            setNeedsDisplay(bounds)
+        }
+    }
+
+    func applyFontStyle() {
+        let font = buildFont()
+        switch state {
+        case .editingText(let ann):
+            ann.font = font
+            ann.isBold = isBold
+            ann.isItalic = isItalic
+            if let tf = textField {
+                tf.font = font
+                tf.frame = textFieldFrame(for: tf.stringValue, origin: ann.startPoint, font: font)
+            }
+        case .selected(let ann) where ann.tool == .text:
+            ann.font = font
+            ann.isBold = isBold
+            ann.isItalic = isItalic
+        default:
+            return
+        }
+        setNeedsDisplay(bounds)
+    }
+
+    /// 兼容旧预览窗口调用
     func updateSelectedAnnotationStyle() {
         switch state {
         case .editingText(let ann):
@@ -650,7 +805,11 @@ class AnnotationCanvas: NSView {
             ann.font = buildFont()
             ann.isBold = isBold
             ann.isItalic = isItalic
-            if let tf = textField { tf.font = ann.font; tf.textColor = ann.color }
+            if let tf = textField {
+                tf.font = ann.font
+                tf.textColor = ann.color
+                tf.frame = textFieldFrame(for: tf.stringValue, origin: ann.startPoint, font: ann.font)
+            }
         case .selected(let ann):
             ann.color = currentColor
             ann.lineWidth = currentLineWidth
@@ -666,6 +825,22 @@ class AnnotationCanvas: NSView {
     }
 
     // MARK: - 操作
+
+    @discardableResult
+    func deleteSelectedAnnotation() -> Bool {
+        if case .selected(let ann) = state {
+            deleteAnnotation(ann)
+            return true
+        }
+        return false
+    }
+
+    func clearSelection() {
+        commitTextEditingIfNeeded()
+        if case .idle = state { return }
+        state = .idle
+        setNeedsDisplay(bounds)
+    }
 
     func deleteAnnotation(_ annotation: Annotation) {
         annotations.removeAll { $0 === annotation }
@@ -708,58 +883,69 @@ class AnnotationCanvas: NSView {
         guard let bg = backgroundImage, !annotation.points.isEmpty else { return }
 
         let f = annotation.frame
-        guard f.width > 1, f.height > 1 else { return }
+        guard f.width > 1, f.height > 1, bounds.width > 0, bounds.height > 0 else { return }
 
         // canvas 点坐标到像素坐标的缩放因子
         let scaleX = CGFloat(bg.width) / bounds.width
         let scaleY = CGFloat(bg.height) / bounds.height
 
-        // 裁剪区域（像素坐标）
-        let cropRect = CGRect(
+        // 完整包围框（像素坐标）与原图边界求交，防止贴边涂抹被拉伸错位
+        let fullCropRect = CGRect(
             x: f.origin.x * scaleX,
             y: f.origin.y * scaleY,
             width: f.width * scaleX,
             height: f.height * scaleY
         ).integral
+        let imageBounds = CGRect(x: 0, y: 0, width: bg.width, height: bg.height)
+        let clampedRect = fullCropRect.intersection(imageBounds)
 
-        guard cropRect.width >= 2, cropRect.height >= 2,
-              let cropped = bg.cropping(to: cropRect) else { return }
+        guard !clampedRect.isNull, clampedRect.width >= 2, clampedRect.height >= 2,
+              fullCropRect.width >= 2, fullCropRect.height >= 2,
+              let cropped = bg.cropping(to: clampedRect) else { return }
 
-        // CIPixellate 像素化：小范围用更大块使马赛克更明显（长边约 6 块）
+        // 马赛克块尺寸与画笔粗细成比例，避免长涂抹块过大、短涂抹过小
         let ciImage = CIImage(cgImage: cropped)
-        let maxSide = max(cropRect.width, cropRect.height)
-        let pixelScale = max(4, maxSide / 6)
+        let blockSize = max(8, (annotation.brushWidth * scaleX * 0.42).rounded())
         guard let filter = CIFilter(name: "CIPixellate") else { return }
-        filter.setValue(ciImage, forKey: kCIInputImageKey)
-        filter.setValue(pixelScale, forKey: kCIInputScaleKey)
+        filter.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
+        filter.setValue(blockSize, forKey: kCIInputScaleKey)
         filter.setValue(CIVector(x: 0, y: 0), forKey: kCIInputCenterKey)
 
-        let ciCtx = CIContext()
         guard let pixelatedCI = filter.outputImage,
-              let pixelatedCG = ciCtx.createCGImage(pixelatedCI, from: ciImage.extent) else { return }
+              let pixelatedCG = Self.ciContext.createCGImage(pixelatedCI, from: ciImage.extent) else { return }
 
         // 创建最终图像：用笔刷路径做 clip，只保留涂抹区域的马赛克
-        let w = Int(cropRect.width), h = Int(cropRect.height)
+        let w = Int(fullCropRect.width), h = Int(fullCropRect.height)
+        let colorSpace: CGColorSpace
+        if let srcSpace = bg.colorSpace, srcSpace.model == .rgb {
+            colorSpace = srcSpace
+        } else {
+            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
         guard let maskCtx = CGContext(
             data: nil, width: w, height: h,
             bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return }
 
-        // CGContext 原点在左下角，需要翻转以匹配 flipped view 坐标
+        // CGContext 原点在左下角，先翻转以匹配 flipped view 的笔刷路径坐标
         maskCtx.translateBy(x: 0, y: CGFloat(h))
         maskCtx.scaleBy(x: 1, y: -1)
 
-        // 构建笔刷路径（转为裁剪区域的局部像素坐标）
+        // 构建笔刷路径（转为 fullCropRect 的局部像素坐标）
         let brushPath = CGMutablePath()
         let pts = annotation.points
         let bw = annotation.brushWidth * scaleX
-        brushPath.move(to: CGPoint(x: (pts[0].x - f.origin.x) * scaleX,
-                                   y: (pts[0].y - f.origin.y) * scaleY))
+        brushPath.move(to: CGPoint(
+            x: pts[0].x * scaleX - fullCropRect.minX,
+            y: pts[0].y * scaleY - fullCropRect.minY
+        ))
         for i in 1..<pts.count {
-            brushPath.addLine(to: CGPoint(x: (pts[i].x - f.origin.x) * scaleX,
-                                          y: (pts[i].y - f.origin.y) * scaleY))
+            brushPath.addLine(to: CGPoint(
+                x: pts[i].x * scaleX - fullCropRect.minX,
+                y: pts[i].y * scaleY - fullCropRect.minY
+            ))
         }
 
         maskCtx.setLineWidth(bw)
@@ -769,10 +955,13 @@ class AnnotationCanvas: NSView {
         maskCtx.replacePathWithStrokedPath()
         maskCtx.clip()
 
-        // 在 clip 内绘制像素化图
+        // 翻回 CG 原生左下角坐标系，把 clampedRect 的像素化图贴回精确偏移位置
         maskCtx.translateBy(x: 0, y: CGFloat(h))
         maskCtx.scaleBy(x: 1, y: -1)
-        maskCtx.draw(pixelatedCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let dx = clampedRect.minX - fullCropRect.minX
+        let dy = clampedRect.minY - fullCropRect.minY
+        let bottomY = CGFloat(h) - dy - clampedRect.height
+        maskCtx.draw(pixelatedCG, in: CGRect(x: dx, y: bottomY, width: clampedRect.width, height: clampedRect.height))
 
         annotation.mosaicImage = maskCtx.makeImage()
     }
@@ -794,7 +983,8 @@ class AnnotationCanvas: NSView {
         case "mono":
             font = NSFont.monospacedSystemFont(ofSize: currentFontSize, weight: isBold ? .bold : .regular)
         case "serif":
-            font = NSFont(name: "Georgia", size: currentFontSize) ?? .systemFont(ofSize: currentFontSize)
+            let base = NSFont(name: "Georgia", size: currentFontSize) ?? .systemFont(ofSize: currentFontSize)
+            font = isBold ? NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask) : base
         default:
             font = isBold ? .boldSystemFont(ofSize: currentFontSize) : .systemFont(ofSize: currentFontSize)
         }

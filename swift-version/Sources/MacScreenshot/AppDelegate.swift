@@ -5,7 +5,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var captureItem: NSMenuItem!
     private var skipPreviewItem: NSMenuItem!
     private var pickerWindows: [ScreenPickerWindow] = []
-    private var eventMonitor: Any?
+    private var pickerLocalMonitor: Any?
+    private var pickerGlobalMoveMonitor: Any?
+    private var pickerGlobalKeyMonitor: Any?
     private var editorWindow: AnnotationEditorWindow?
     private var preferencesWindow: PreferencesWindow?
     private var aboutWindow: AboutWindow?
@@ -48,7 +50,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let aboutItem = NSMenuItem(title: "About Simple Snip", action: #selector(showAbout), keyEquivalent: "")
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "Simple Snip"
+        let aboutItem = NSMenuItem(title: "About \(appName)", action: #selector(showAbout), keyEquivalent: "")
         aboutItem.target = self
         menu.addItem(aboutItem)
 
@@ -69,10 +74,73 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         aboutWindow = AboutWindow()
         DispatchQueue.main.async { [weak self] in
             self?.aboutWindow?.present(autoDismiss: true)
+            self?.checkSiblingInstanceConflict()
         }
     }
 
-    // MARK: - 统一截图（拖选 / 点窗口）
+    /// 开发版启动时检查正式版是否在运行（反之亦然），避免全局快捷键冲突。
+    private func checkSiblingInstanceConflict() {
+        guard let myID = Bundle.main.bundleIdentifier else { return }
+        let siblingID: String?
+        let siblingName: String
+        if myID == "com.cloudcr.simplescreenshot.dev" {
+            siblingID = "com.cloudcr.simplescreenshot"
+            siblingName = "Simple Snip"
+        } else if myID == "com.cloudcr.simplescreenshot" {
+            siblingID = "com.cloudcr.simplescreenshot.dev"
+            siblingName = "Simple Snip Dev"
+        } else {
+            siblingID = nil
+            siblingName = ""
+        }
+        guard let siblingID else { return }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: siblingID)
+        guard !running.isEmpty else { return }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(siblingName) Is Also Running"
+        alert.informativeText = "Running both versions at the same time will cause global shortcut conflicts. Quit \(siblingName) now?"
+        alert.addButton(withTitle: "Quit \(siblingName)")
+        alert.addButton(withTitle: "Keep Both")
+        if alert.runModal() == .alertFirstButtonReturn {
+            for app in running {
+                app.terminate()
+            }
+            // 等对方释放全局热键后重新注册一次
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                HotKeyCenter.shared.registerCurrent()
+            }
+        }
+    }
+
+    // MARK: - 权限检查
+
+    /// 截图前确认屏幕录制权限；未授权时引导打开系统设置，避免静默截出纯壁纸。
+    private func ensureScreenRecordingPermission() -> Bool {
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+        _ = CGRequestScreenCaptureAccess()
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = "Simple Snip needs Screen Recording permission to capture your screen. Enable it in System Settings → Privacy & Security → Screen Recording, then quit and reopen Simple Snip."
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        return false
+    }
+
+    // MARK: - 统一截图（就地选区 / 调框 / 标注）
 
     @objc private func toggleUnifiedCapture() {
         if captureSession != nil {
@@ -83,13 +151,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if now - lastCaptureUptime < 0.35 { return }
         lastCaptureUptime = now
         guard editorWindow == nil else { return }
+        guard ensureScreenRecordingPermission() else { return }
         aboutWindow?.dismiss()
         closeAllPickers()
 
+        startCaptureSession(fullScreen: nil)
+    }
+
+    private func startCaptureSession(fullScreen targetScreen: NSScreen?) {
         let session = CaptureSession()
-        session.onCapture = { [weak self] image, screen, anchor in
+        session.onComplete = { [weak self] image, screen, optionHeld, forceClipboard, alreadyFlashed in
             self?.captureSession = nil
-            self?.deliver(image: image, on: screen, anchor: anchor)
+            self?.export(image, on: screen, optionHeld: optionHeld, forceClipboard: forceClipboard, alreadyFlashed: alreadyFlashed)
         }
         session.onRegion = { [weak self] screen, rect in
             self?.captureSession = nil
@@ -104,7 +177,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateActivationPolicy()
         }
         captureSession = session
-        session.start()
+        if let targetScreen {
+            session.startFullScreen(on: targetScreen)
+        } else {
+            session.start()
+        }
     }
 
     private func captureRegion(_ rect: NSRect, on screen: NSScreen) {
@@ -131,8 +208,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func captureFullScreen() {
         guard editorWindow == nil, captureSession == nil else { return }
+        guard ensureScreenRecordingPermission() else { return }
         aboutWindow?.dismiss()
         closeAllPickers()
+
+        // 单屏时直接进入全屏截图/就地编辑，无需额外点一次红框确认
+        if NSScreen.screens.count == 1, let onlyScreen = NSScreen.screens.first {
+            handleFullScreenSelection(screen: onlyScreen, displayID: ScreenCapture.displayID(for: onlyScreen))
+            return
+        }
 
         for screen in NSScreen.screens {
             let picker = ScreenPickerWindow(screen: screen, onSelect: { [weak self] selectedScreen, displayID in
@@ -144,9 +228,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             picker.orderFrontRegardless()
         }
 
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+        pickerLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .keyDown]) { [weak self] event in
+            if event.type == .keyDown, event.keyCode == 53 {
+                self?.closeAllPickers()
+                return nil
+            }
             self?.updatePickerHighlights()
             return event
+        }
+        pickerGlobalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            self?.updatePickerHighlights()
+        }
+        pickerGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            if event.keyCode == 53 {
+                self?.closeAllPickers()
+            }
         }
         updatePickerHighlights()
     }
@@ -160,16 +256,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleFullScreenSelection(screen: NSScreen, displayID: CGDirectDisplayID) {
         closeAllPickers()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let fullImage = ScreenCapture.captureFullImage(displayID: displayID) else { return }
-            self?.deliver(image: fullImage, on: screen, anchor: screen.visibleFrame)
+        if AppPreferences.skipPreview {
+            let optionHeld = NSEvent.modifierFlags.contains(.option)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let fullImage = ScreenCapture.captureFullImage(displayID: displayID) else { return }
+                self?.export(fullImage, on: screen, optionHeld: optionHeld, forceClipboard: false)
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.startCaptureSession(fullScreen: screen)
+            }
         }
     }
 
     private func closeAllPickers() {
-        if let monitor = eventMonitor {
+        if let monitor = pickerLocalMonitor {
             NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
+            pickerLocalMonitor = nil
+        }
+        if let monitor = pickerGlobalMoveMonitor {
+            NSEvent.removeMonitor(monitor)
+            pickerGlobalMoveMonitor = nil
+        }
+        if let monitor = pickerGlobalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            pickerGlobalKeyMonitor = nil
         }
         for window in pickerWindows {
             window.orderOut(nil)
@@ -178,12 +289,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pickerWindows.removeAll()
     }
 
-    // MARK: - 标记编辑器
+    // MARK: - 标记编辑器（保留给快照失败时的兜底路径）
 
     /// 跳过预览时直接保存；否则打开标注窗口。
     private func deliver(image: CGImage, on screen: NSScreen, anchor: NSRect?) {
         if AppPreferences.skipPreview {
-            export(image, on: screen)
+            export(image, on: screen, optionHeld: NSEvent.modifierFlags.contains(.option), forceClipboard: false)
         } else {
             openEditor(image: image, on: screen, anchor: anchor)
         }
@@ -192,7 +303,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func openEditor(image: CGImage, on screen: NSScreen, anchor: NSRect?) {
         let editor = AnnotationEditorWindow(image: image, screen: screen, anchor: anchor)
         editor.onSave = { [weak self] image in
-            self?.export(image, on: screen)
+            self?.export(image, on: screen, optionHeld: NSEvent.modifierFlags.contains(.option), forceClipboard: false)
         }
         editor.onClose = { [weak self] in
             self?.editorWindow = nil
@@ -204,25 +315,74 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 按偏好设置写入剪贴板、文件，或两者。按住 Option 时在剪贴板和文件之间对调。只存文件失败时退回剪贴板。
-    private func export(_ image: CGImage, on screen: NSScreen) {
-        let destination = AppPreferences.destination.resolving(optionHeld: NSEvent.modifierFlags.contains(.option))
-        var ok = false
-        if destination == .clipboard || destination == .both {
-            ok = ScreenCapture.writeToClipboard(image)
-        }
-        if destination == .file || destination == .both {
-            if AppPreferences.saveDirectory == nil {
-                _ = chooseSaveDirectory()
-            }
-            let saved = AppPreferences.withSaveDirectory { ScreenCapture.saveImage(image, to: $0) } ?? nil
-            if saved != nil {
-                ok = true
-            } else if destination == .file {
-                ok = ScreenCapture.writeToClipboard(image)
+    // MARK: - 异步导出与保存
+
+    /// 按偏好设置写入剪贴板、文件，或两者。编码与写盘在后台线程完成，避免大图阻塞主线程。
+    private func export(_ image: CGImage, on screen: NSScreen, optionHeld: Bool, forceClipboard: Bool, alreadyFlashed: Bool = false) {
+        let destination: SaveDestination = forceClipboard
+            ? .clipboard
+            : AppPreferences.destination.resolving(optionHeld: optionHeld)
+
+        var userCancelledFolderChoice = false
+        if (destination == .file || destination == .both), AppPreferences.saveDirectory == nil {
+            if chooseSaveDirectory() == nil {
+                userCancelledFolderChoice = true
             }
         }
-        if ok { FlashWindow.show(on: screen) }
+
+        let scale = screen.backingScaleFactor
+        let wantsClipboard = destination == .clipboard || destination == .both
+        let wantsFile = (destination == .file || destination == .both) && !userCancelledFolderChoice
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var clipboardPayload: ScreenCapture.ClipboardPayload?
+            if wantsClipboard {
+                clipboardPayload = ScreenCapture.encodeClipboardPayload(image, scale: scale)
+            }
+
+            var savedURL: URL?
+            if wantsFile {
+                savedURL = AppPreferences.withSaveDirectory { ScreenCapture.saveImage(image, to: $0) } ?? nil
+            }
+
+            // 只存文件但未选目录或写盘失败时，退回剪贴板以免截图丢失
+            let fallbackToClipboard = (destination == .file) && (savedURL == nil)
+            if fallbackToClipboard && clipboardPayload == nil {
+                clipboardPayload = ScreenCapture.encodeClipboardPayload(image, scale: scale)
+            }
+
+            DispatchQueue.main.async {
+                var ok = false
+                if let payload = clipboardPayload {
+                    ok = ScreenCapture.writePayloadToClipboard(payload)
+                }
+                if savedURL != nil {
+                    ok = true
+                }
+                if ok && !alreadyFlashed {
+                    FlashWindow.show(on: screen)
+                }
+
+                // 实际写盘失败时给出明确提示，不再静默吞错
+                if wantsFile && savedURL == nil {
+                    self?.presentSaveFailureAlert(copiedToClipboard: fallbackToClipboard && ok)
+                }
+            }
+        }
+    }
+
+    private func presentSaveFailureAlert(copiedToClipboard: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could Not Save Screenshot to File"
+        if copiedToClipboard {
+            alert.informativeText = "The selected folder could not be written to. Your screenshot has been copied to the clipboard instead. You can choose a new folder in Preferences."
+        } else {
+            alert.informativeText = "The selected folder could not be written to. Check folder permissions or choose a new folder in Preferences."
+        }
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// 第一次保存到文件时让用户选目录。取消则返回 nil，由调用方改存剪贴板。

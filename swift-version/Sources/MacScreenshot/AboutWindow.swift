@@ -39,7 +39,10 @@ final class AboutWindow: NSPanel {
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        let nameLabel = NSTextField(labelWithString: "Simple Snip")
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "Simple Snip"
+        let nameLabel = NSTextField(labelWithString: appName)
         nameLabel.font = .systemFont(ofSize: 26, weight: .medium)
         nameLabel.textColor = .white
 

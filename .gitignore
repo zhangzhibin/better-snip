@@ -5,6 +5,7 @@ tauri-version/dist/
 
 # Swift / Xcode
 swift-version/.build/
+swift-version/dev-app/
 swift-version/DerivedData/
 swift-version/*.xcodeproj/xcuserdata/
 swift-version/*.xcworkspace/xcuserdata/

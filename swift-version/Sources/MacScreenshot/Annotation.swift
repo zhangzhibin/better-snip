@@ -58,45 +58,71 @@ class Annotation {
         self.lineWidth = lineWidth
     }
 
+    /// 缩放时的初始几何快照，避免基于包含 lineWidth 的 frame 逐帧累乘产生漂移
+    struct ResizeSnapshot {
+        let startPoint: NSPoint
+        let endPoint: NSPoint
+        let points: [NSPoint]
+        let frame: NSRect
+        let innerBounds: NSRect
+        let padding: CGFloat
+    }
+
+    var supportsResizeHandles: Bool {
+        tool != .text && tool != .crop
+    }
+
     /// 标记的包围框
     var frame: NSRect {
+        let pad = framePadding
+        let inner = geometricBounds
+        guard !inner.isNull else { return .zero }
+        if pad == 0 { return inner }
+        return inner.insetBy(dx: -pad, dy: -pad)
+    }
+
+    /// 包围框相对几何顶点外扩的边距（用于缩放时还原内框，避免漂移）
+    var framePadding: CGFloat {
         switch tool {
-        case .arrow, .line:
-            return NSRect(
-                x: min(startPoint.x, endPoint.x) - lineWidth,
-                y: min(startPoint.y, endPoint.y) - lineWidth,
-                width: abs(endPoint.x - startPoint.x) + lineWidth * 2,
-                height: abs(endPoint.y - startPoint.y) + lineWidth * 2
-            )
-        case .rect, .ellipse:
-            return normalizedRect
-        case .freehand:
-            guard !points.isEmpty else { return .zero }
-            var minX = CGFloat.infinity, minY = CGFloat.infinity
-            var maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
-            for p in points {
-                minX = min(minX, p.x); minY = min(minY, p.y)
-                maxX = max(maxX, p.x); maxY = max(maxY, p.y)
-            }
-            return NSRect(x: minX - lineWidth, y: minY - lineWidth,
-                          width: maxX - minX + lineWidth * 2, height: maxY - minY + lineWidth * 2)
+        case .arrow, .line, .freehand:
+            return lineWidth
         case .mosaic:
-            guard !points.isEmpty else { return .zero }
+            return brushWidth / 2
+        case .rect, .ellipse, .text, .crop:
+            return 0
+        }
+    }
+
+    /// 不含线宽外扩的几何顶点包围框
+    var geometricBounds: NSRect {
+        switch tool {
+        case .arrow, .line, .rect, .ellipse:
+            return normalizedRect
+        case .freehand, .mosaic:
+            guard !points.isEmpty else { return .null }
             var minX = CGFloat.infinity, minY = CGFloat.infinity
             var maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
             for p in points {
                 minX = min(minX, p.x); minY = min(minY, p.y)
                 maxX = max(maxX, p.x); maxY = max(maxY, p.y)
             }
-            let hw = brushWidth / 2
-            return NSRect(x: minX - hw, y: minY - hw,
-                          width: maxX - minX + brushWidth, height: maxY - minY + brushWidth)
+            return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         case .text:
-            let size = textSize
-            return NSRect(origin: startPoint, size: size)
+            return NSRect(origin: startPoint, size: textSize)
         case .crop:
             return .zero
         }
+    }
+
+    func makeResizeSnapshot() -> ResizeSnapshot {
+        ResizeSnapshot(
+            startPoint: startPoint,
+            endPoint: endPoint,
+            points: points,
+            frame: frame,
+            innerBounds: geometricBounds,
+            padding: framePadding
+        )
     }
 
     /// rect/ellipse 的规范化矩形
@@ -248,7 +274,21 @@ class Annotation {
             let inner = r.insetBy(dx: tolerance, dy: tolerance)
             return outer.contains(point) && (inner.isEmpty || !inner.contains(point))
         case .ellipse:
-            return frame.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+            let r = normalizedRect
+            guard r.width > 0, r.height > 0 else { return false }
+            let rx = r.width / 2
+            let ry = r.height / 2
+            let dx = point.x - r.midX
+            let dy = point.y - r.midY
+            let outerRx = rx + tolerance
+            let outerRy = ry + tolerance
+            let outerDist = (dx * dx) / (outerRx * outerRx) + (dy * dy) / (outerRy * outerRy)
+            guard outerDist <= 1 else { return false }
+            let innerRx = rx - tolerance
+            let innerRy = ry - tolerance
+            if innerRx <= 0 || innerRy <= 0 { return true }
+            let innerDist = (dx * dx) / (innerRx * innerRx) + (dy * dy) / (innerRy * innerRy)
+            return innerDist >= 1
         case .freehand:
             for i in 1..<points.count {
                 if distanceToSegment(point: point, a: points[i-1], b: points[i]) < tolerance {
@@ -298,21 +338,27 @@ class Annotation {
         }
     }
 
-    /// 根据新 frame 缩放标记
-    func resize(to newFrame: NSRect) {
-        let old = frame
-        guard old.width > 0, old.height > 0 else { return }
-        let sx = newFrame.width / old.width
-        let sy = newFrame.height / old.height
+    /// 根据初始快照和新 frame 缩放标记（不产生逐帧漂移）
+    func resize(from snapshot: ResizeSnapshot, to newFrame: NSRect) {
+        let pad = snapshot.padding
+        let oldInner = snapshot.innerBounds
+        guard !oldInner.isNull else { return }
+
+        let targetInner: NSRect
+        if pad > 0 {
+            let w = max(2, newFrame.width - pad * 2)
+            let h = max(2, newFrame.height - pad * 2)
+            targetInner = NSRect(x: newFrame.midX - w / 2, y: newFrame.midY - h / 2, width: w, height: h)
+        } else {
+            targetInner = newFrame
+        }
 
         switch tool {
         case .arrow, .line, .rect, .ellipse:
-            startPoint = scaled(startPoint, from: old, to: newFrame, sx: sx, sy: sy)
-            endPoint = scaled(endPoint, from: old, to: newFrame, sx: sx, sy: sy)
+            startPoint = mapped(snapshot.startPoint, from: oldInner, to: targetInner)
+            endPoint = mapped(snapshot.endPoint, from: oldInner, to: targetInner)
         case .freehand, .mosaic:
-            for i in 0..<points.count {
-                points[i] = scaled(points[i], from: old, to: newFrame, sx: sx, sy: sy)
-            }
+            points = snapshot.points.map { mapped($0, from: oldInner, to: targetInner) }
         case .text:
             startPoint = newFrame.origin
         case .crop:
@@ -320,8 +366,72 @@ class Annotation {
         }
     }
 
-    private func scaled(_ p: NSPoint, from old: NSRect, to new: NSRect, sx: CGFloat, sy: CGFloat) -> NSPoint {
-        NSPoint(x: new.origin.x + (p.x - old.origin.x) * sx,
-                y: new.origin.y + (p.y - old.origin.y) * sy)
+    /// 兼容旧调用
+    func resize(to newFrame: NSRect) {
+        resize(from: makeResizeSnapshot(), to: newFrame)
+    }
+
+    private func mapped(_ p: NSPoint, from old: NSRect, to new: NSRect) -> NSPoint {
+        let x: CGFloat
+        if old.width > 0.001 {
+            x = new.origin.x + (p.x - old.origin.x) * (new.width / old.width)
+        } else {
+            x = new.midX
+        }
+        let y: CGFloat
+        if old.height > 0.001 {
+            y = new.origin.y + (p.y - old.origin.y) * (new.height / old.height)
+        } else {
+            y = new.midY
+        }
+        return NSPoint(x: x, y: y)
+    }
+}
+
+enum AnnotationRenderer {
+    /// 把画布上的标注合成到原图像素空间，尽量保留原图色彩空间（避免 Display P3 偏色）。
+    static func renderComposite(baseImage: CGImage, annotations: [Annotation], canvasSize: NSSize) -> CGImage? {
+        guard !annotations.isEmpty else { return baseImage }
+        let w = baseImage.width
+        let h = baseImage.height
+        guard w > 0, h > 0, canvasSize.width > 0, canvasSize.height > 0 else { return baseImage }
+
+        let colorSpace: CGColorSpace
+        if let srcSpace = baseImage.colorSpace, srcSpace.model == .rgb {
+            colorSpace = srcSpace
+        } else {
+            colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.draw(baseImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let scaleX = CGFloat(w) / canvasSize.width
+        let scaleY = CGFloat(h) / canvasSize.height
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        for ann in annotations {
+            ctx.saveGState()
+            ctx.scaleBy(x: scaleX, y: scaleY)
+            ctx.translateBy(x: 0, y: canvasSize.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ann.draw()
+            ctx.restoreGState()
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
     }
 }

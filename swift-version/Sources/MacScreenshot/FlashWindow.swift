@@ -1,8 +1,8 @@
 import Cocoa
 
 enum FlashWindow {
-    /// 在指定屏幕上显示闪屏动画
-    static func show(on screen: NSScreen) {
+    /// 在指定屏幕上显示闪屏动画。onPeak 会在白光最亮时回调，适合在此时撤掉遮罩实现无缝拍照感。
+    static func show(on screen: NSScreen, onPeak: (() -> Void)? = nil) {
         let window = NSWindow(
             contentRect: screen.frame,
             styleMask: .borderless,
@@ -24,6 +24,7 @@ enum FlashWindow {
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             window.animator().alphaValue = 0.7
         }, completionHandler: {
+            onPeak?()
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.35
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
