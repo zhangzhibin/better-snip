@@ -53,6 +53,13 @@ final class PreferencesAndCaptureMathTests: XCTestCase {
         AppPreferences.clearHotkey()
         XCTAssertFalse(AppPreferences.isHotkeyEnabled)
         XCTAssertEqual(AppPreferences.shortcutDisplay(), "None")
+
+        // 剪贴板高精度选项默认关闭，开启后可持久化，恢复默认后回到关闭
+        XCTAssertFalse(AppPreferences.clipboardHighPrecision)
+        AppPreferences.clipboardHighPrecision = true
+        XCTAssertTrue(AppPreferences.clipboardHighPrecision)
+        AppPreferences.restoreDefaults()
+        XCTAssertFalse(AppPreferences.clipboardHighPrecision)
     }
 
     func testScreenCaptureCropImageRetinaAndMinimumGuard() throws {

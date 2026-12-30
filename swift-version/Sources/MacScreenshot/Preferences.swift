@@ -46,6 +46,7 @@ enum AppPreferences {
     private static let skipPreviewKey = "skipPreview"
     private static let imageFormatKey = "imageFormat"
     private static let imageQualityKey = "imageQuality"
+    private static let clipboardHighPrecisionKey = "clipboardHighPrecision"
 
     /// kVK_ANSI_C
     static let defaultKeyCode: UInt16 = 8
@@ -155,6 +156,12 @@ enum AppPreferences {
         set { UserDefaults.standard.set(min(100, max(1, newValue)), forKey: imageQualityKey) }
     }
 
+    /// 是否在剪贴板保留高精度无损图（TIFF + 无损 PNG）。关闭时剪贴板跟随文件格式与质量，显著减小体积。默认关闭。
+    static var clipboardHighPrecision: Bool {
+        get { UserDefaults.standard.bool(forKey: clipboardHighPrecisionKey) }
+        set { UserDefaults.standard.set(newValue, forKey: clipboardHighPrecisionKey) }
+    }
+
     /// 打开后截图不进入标注预览，直接按保存去向写出。默认关闭。
     static var skipPreview: Bool {
         get { UserDefaults.standard.bool(forKey: skipPreviewKey) }
@@ -177,7 +184,7 @@ enum AppPreferences {
     /// 快捷键、保存去向、格式、质量和目录都回到初始值。
     static func restoreDefaults() {
         let defaults = UserDefaults.standard
-        for key in [keyCodeKey, modifiersKey, characterKey, hotkeyEnabledKey, directoryKey, bookmarkKey, destinationKey, skipPreviewKey, imageFormatKey, imageQualityKey] {
+        for key in [keyCodeKey, modifiersKey, characterKey, hotkeyEnabledKey, directoryKey, bookmarkKey, destinationKey, skipPreviewKey, imageFormatKey, imageQualityKey, clipboardHighPrecisionKey] {
             defaults.removeObject(forKey: key)
         }
     }

@@ -14,13 +14,14 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
     private let formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let qualitySlider = NSSlider(value: 90, minValue: 1, maxValue: 100, target: nil, action: nil)
     private let qualityLabel = NSTextField(labelWithString: "90%")
+    private let clipboardHighPrecisionCheckbox = NSButton(checkboxWithTitle: "Keep high precision (lossless TIFF + PNG)", target: nil, action: nil)
     private let pathLabel = NSTextField(labelWithString: "")
     private let screenRecordingStatus = NSTextField(labelWithString: "")
     private let screenRecordingButton = NSButton(title: "Grant Access…", target: nil, action: nil)
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 448),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 484),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -34,9 +35,10 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         let previewLabel = NSTextField(labelWithString: "Preview")
         let formatLabel = NSTextField(labelWithString: "Format")
         let qualityTitle = NSTextField(labelWithString: "Quality")
+        let clipboardLabel = NSTextField(labelWithString: "Clipboard")
         let folderLabel = NSTextField(labelWithString: "Folder")
         let screenRecordingTitle = NSTextField(labelWithString: "Screen Recording")
-        for label in [shortcutLabel, destinationLabel, previewLabel, formatLabel, qualityTitle, folderLabel, screenRecordingTitle] {
+        for label in [shortcutLabel, destinationLabel, previewLabel, formatLabel, qualityTitle, clipboardLabel, folderLabel, screenRecordingTitle] {
             label.alignment = .right
             label.font = .systemFont(ofSize: 13)
         }
@@ -99,6 +101,11 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         qualitySlider.setContentHuggingPriority(.defaultLow, for: .horizontal)
         qualityLabel.setContentHuggingPriority(.required, for: .horizontal)
 
+        clipboardHighPrecisionCheckbox.state = AppPreferences.clipboardHighPrecision ? .on : .off
+        clipboardHighPrecisionCheckbox.target = self
+        clipboardHighPrecisionCheckbox.action = #selector(clipboardHighPrecisionChanged(_:))
+        clipboardHighPrecisionCheckbox.toolTip = "When off, Clipboard uses the same format and quality as saved files for smaller size"
+
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.font = .systemFont(ofSize: 12)
         pathLabel.textColor = .secondaryLabelColor
@@ -123,7 +130,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         screenRecordingRow.alignment = .centerY
         updateScreenRecordingControls()
 
-        let hint = NSTextField(wrappingLabelWithString: "Hold Option to swap Clipboard and File. Skip preview saves immediately. Choose a folder the first time a file is saved. PNG merges similar colors automatically. Quality applies to JPEG and WebP. Clipboard stays lossless. Delete in the shortcut field turns the shortcut off.")
+        let hint = NSTextField(wrappingLabelWithString: "Hold Option to swap Clipboard and File. Skip preview saves immediately. Choose a folder the first time a file is saved. PNG merges similar colors automatically. Quality applies to JPEG and WebP. Turn on Clipboard high precision for lossless TIFF + PNG; otherwise Clipboard matches the file format and quality. Delete in the shortcut field turns the shortcut off.")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
 
@@ -142,6 +149,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
             [previewLabel, skipPreviewCheckbox],
             [formatLabel, formatPopup],
             [qualityTitle, qualityRow],
+            [clipboardLabel, clipboardHighPrecisionCheckbox],
             [folderLabel, folderRow],
             [screenRecordingTitle, screenRecordingRow],
         ])
@@ -215,6 +223,10 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         updateQualityControls()
     }
 
+    @objc private func clipboardHighPrecisionChanged(_ sender: NSButton) {
+        AppPreferences.clipboardHighPrecision = sender.state == .on
+    }
+
     private func updateQualityControls() {
         let format = AppPreferences.imageFormat
         qualitySlider.isEnabled = format.usesQuality
@@ -248,6 +260,7 @@ final class PreferencesWindow: NSWindow, NSWindowDelegate {
         }
         qualitySlider.doubleValue = Double(AppPreferences.imageQuality)
         updateQualityControls()
+        clipboardHighPrecisionCheckbox.state = AppPreferences.clipboardHighPrecision ? .on : .off
         updatePathLabel()
         HotKeyCenter.shared.registerCurrent()
         onShortcutChanged?()

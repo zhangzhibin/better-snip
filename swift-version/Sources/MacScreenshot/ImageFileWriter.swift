@@ -4,7 +4,7 @@ import Compression
 import ImageIO
 import UniformTypeIdentifiers
 
-/// 把截图编码成文件数据。PNG 默认走减色索引图；剪贴板不走这里的有损路径。
+/// 把截图编码成文件数据（剪贴板未开启高精度时也复用这里的格式与质量设置）。
 enum ImageFileWriter {
 
     /// 生成带可选 DPI 元数据的无损 PNG（供文件保存或剪贴板写入使用）
@@ -25,17 +25,17 @@ enum ImageFileWriter {
         return data as Data
     }
 
-    static func data(for image: CGImage, format: ImageFileFormat, quality: Int) -> Data? {
+    static func data(for image: CGImage, format: ImageFileFormat, quality: Int, scale: CGFloat = 1) -> Data? {
         switch format {
         case .losslessPng:
-            return losslessPNG(image)
+            return losslessPNG(image, scale: scale)
         case .png:
-            guard let lossless = losslessPNG(image) else { return nil }
-            guard let quantized = quantizedPNG(image) else { return lossless }
+            guard let lossless = losslessPNG(image, scale: scale) else { return nil }
+            guard let quantized = quantizedPNG(image, scale: scale) else { return lossless }
             // 减色后更大时保留无损文件，避免照片类画面越压越大。
             return quantized.count < lossless.count ? quantized : lossless
         case .jpeg:
-            return imageIOData(image, type: UTType.jpeg.identifier as CFString, quality: quality)
+            return imageIOData(image, type: UTType.jpeg.identifier as CFString, quality: quality, scale: scale)
         case .webp:
             return webpData(image, quality: quality)
         }
@@ -59,18 +59,23 @@ enum ImageFileWriter {
         return data
     }
 
-    private static func imageIOData(_ image: CGImage, type: CFString, quality: Int) -> Data? {
+    private static func imageIOData(_ image: CGImage, type: CFString, quality: Int, scale: CGFloat = 1) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, type, 1, nil) else { return nil }
         let fraction = CGFloat(min(100, max(1, quality))) / 100
-        let props = [kCGImageDestinationLossyCompressionQuality: fraction] as CFDictionary
-        CGImageDestinationAddImage(dest, image, props)
+        let dpi = max(1, scale) * 72
+        let props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: fraction,
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
     }
 
     /// 合并相近颜色，写成带透明通道的 8 位索引 PNG。颜色不超过 256 时结果仍是无损的。
-    private static func quantizedPNG(_ image: CGImage) -> Data? {
+    private static func quantizedPNG(_ image: CGImage, scale: CGFloat = 1) -> Data? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0, width <= 20_000, height <= 20_000 else { return nil }
@@ -120,7 +125,7 @@ enum ImageFileWriter {
             indexOf: indexOf
         )
         pixels.removeAll(keepingCapacity: false)
-        return encodeIndexedPNG(width: width, height: height, palette: palette, indexes: indexes)
+        return encodeIndexedPNG(width: width, height: height, palette: palette, indexes: indexes, scale: scale)
     }
 
     /// 画进 RGBA 缓冲再还原预乘，得到从上到下的直线 Alpha。
@@ -168,13 +173,24 @@ enum ImageFileWriter {
         return indexes
     }
 
-    private static func encodeIndexedPNG(width: Int, height: Int, palette: [CountedColor], indexes: [UInt8]) -> Data? {
+    private static func encodeIndexedPNG(width: Int, height: Int, palette: [CountedColor], indexes: [UInt8], scale: CGFloat = 1) -> Data? {
         var file = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         var ihdr = Data()
         ihdr.append(be32(UInt32(width)))
         ihdr.append(be32(UInt32(height)))
         ihdr.append(contentsOf: [8, 3, 0, 0, 0])
         file.append(chunk("IHDR", ihdr))
+
+        // 写入 pHYs 物理分辨率块，确保 Retina 剪贴板/文件粘贴时按逻辑尺寸显示
+        let effectiveScale = max(1, scale)
+        if effectiveScale > 1.01 {
+            let ppm = UInt32((72.0 * effectiveScale / 0.0254).rounded())
+            var phys = Data()
+            phys.append(be32(ppm))
+            phys.append(be32(ppm))
+            phys.append(1) // unit = meter
+            file.append(chunk("pHYs", phys))
+        }
 
         var plte = Data()
         plte.reserveCapacity(palette.count * 3)

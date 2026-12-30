@@ -110,13 +110,50 @@ final class ImageFileWriterTests: XCTestCase {
 
     func testClipboardPayloadSetsLogicalRetinaSize() throws {
         let image = try makeSolidPaletteImage(width: 400, height: 200)
-        let payload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(image, scale: 2))
+        let payload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(image, scale: 2, highPrecision: true))
 
-        let rep = try XCTUnwrap(NSBitmapImageRep(data: payload.tiffData))
+        let tiffData = try XCTUnwrap(payload.tiffData)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiffData))
         XCTAssertEqual(rep.pixelsWide, 400)
         XCTAssertEqual(rep.pixelsHigh, 200)
         XCTAssertEqual(rep.size.width, 200, accuracy: 0.5)
         XCTAssertEqual(rep.size.height, 100, accuracy: 0.5)
         XCTAssertNotNil(payload.pngData)
+    }
+
+    func testClipboardPayloadMatchesFileFormatWhenHighPrecisionOff() throws {
+        let image = try makeGradientImage(width: 300, height: 200)
+        let highPayload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(image, scale: 2, highPrecision: true))
+        let highTiffSize = try XCTUnwrap(highPayload.tiffData).count
+
+        // PNG（默认减色）模式：不写 TIFF，写减色 PNG，且带 2x pHYs 144 DPI 元数据
+        let pngPayload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(
+            image, scale: 2, highPrecision: false, format: .png, quality: 90
+        ))
+        XCTAssertNil(pngPayload.tiffData)
+        let pngData = try XCTUnwrap(pngPayload.pngData)
+        XCTAssertLessThan(pngData.count, highTiffSize)
+        let pngSrc = try XCTUnwrap(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let pngProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(pngSrc, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(pngProps[kCGImagePropertyDPIWidth] as? Double ?? 0, 144.0, accuracy: 1.5)
+
+        // JPEG 模式：不写 TIFF，写 public.jpeg 且体积显著小于高精度 TIFF，带 144 DPI
+        let jpegPayload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(
+            image, scale: 2, highPrecision: false, format: .jpeg, quality: 80
+        ))
+        XCTAssertNil(jpegPayload.tiffData)
+        let jpegData = try XCTUnwrap(jpegPayload.data(for: ScreenCapture.jpegPasteboardType))
+        XCTAssertLessThan(jpegData.count, highTiffSize / 5)
+        let jpegSrc = try XCTUnwrap(CGImageSourceCreateWithData(jpegData as CFData, nil))
+        let jpegProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(jpegSrc, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(jpegProps[kCGImagePropertyDPIWidth] as? Double ?? 0, 144.0, accuracy: 1.5)
+
+        // WebP 模式：不写 TIFF，写 org.webmproject.webp + 同质量 JPEG 兜底
+        let webpPayload = try XCTUnwrap(ScreenCapture.encodeClipboardPayload(
+            image, scale: 2, highPrecision: false, format: .webp, quality: 80
+        ))
+        XCTAssertNil(webpPayload.tiffData)
+        XCTAssertNotNil(webpPayload.data(for: ScreenCapture.webpPasteboardType))
+        XCTAssertNotNil(webpPayload.data(for: ScreenCapture.jpegPasteboardType))
     }
 }

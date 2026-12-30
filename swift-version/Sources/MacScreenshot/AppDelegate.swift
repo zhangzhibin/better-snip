@@ -331,24 +331,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let scale = screen.backingScaleFactor
+        let highPrecision = AppPreferences.clipboardHighPrecision
+        let format = AppPreferences.imageFormat
+        let quality = AppPreferences.imageQuality
         let wantsClipboard = destination == .clipboard || destination == .both
         let wantsFile = (destination == .file || destination == .both) && !userCancelledFolderChoice
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var clipboardPayload: ScreenCapture.ClipboardPayload?
             if wantsClipboard {
-                clipboardPayload = ScreenCapture.encodeClipboardPayload(image, scale: scale)
+                clipboardPayload = ScreenCapture.encodeClipboardPayload(
+                    image,
+                    scale: scale,
+                    highPrecision: highPrecision,
+                    format: format,
+                    quality: quality
+                )
             }
 
             var savedURL: URL?
             if wantsFile {
-                savedURL = AppPreferences.withSaveDirectory { ScreenCapture.saveImage(image, to: $0) } ?? nil
+                savedURL = AppPreferences.withSaveDirectory {
+                    ScreenCapture.saveImage(image, to: $0, scale: scale, format: format, quality: quality)
+                } ?? nil
             }
 
             // 只存文件但未选目录或写盘失败时，退回剪贴板以免截图丢失
             let fallbackToClipboard = (destination == .file) && (savedURL == nil)
             if fallbackToClipboard && clipboardPayload == nil {
-                clipboardPayload = ScreenCapture.encodeClipboardPayload(image, scale: scale)
+                clipboardPayload = ScreenCapture.encodeClipboardPayload(
+                    image,
+                    scale: scale,
+                    highPrecision: highPrecision,
+                    format: format,
+                    quality: quality
+                )
             }
 
             DispatchQueue.main.async {

@@ -1082,11 +1082,18 @@ private final class CaptureOverlayView: NSView {
         }
     }
 
+    private static let labelTextColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+    private static let labelAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+        .foregroundColor: labelTextColor,
+    ]
+    private static let hintAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+        .foregroundColor: labelTextColor,
+    ]
+
     private func drawLabel(_ text: String, near rect: NSRect) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ]
+        let attrs = Self.labelAttributes
         let size = (text as NSString).size(withAttributes: attrs)
         var origin = NSPoint(x: rect.minX + 4, y: rect.minY - size.height - 6)
         if origin.y < 6 {
@@ -1108,10 +1115,7 @@ private final class CaptureOverlayView: NSView {
 
     private func drawHint() {
         let text = "Drag to select   ·   Click a window   ·   Right-click / Esc to cancel"
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: NSColor.white,
-        ]
+        let attrs = Self.hintAttributes
         let size = (text as NSString).size(withAttributes: attrs)
         let origin = NSPoint(x: (bounds.width - size.width) / 2, y: 36)
         let background = NSRect(
